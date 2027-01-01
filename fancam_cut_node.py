@@ -1,5 +1,8 @@
 import os
+import shutil
 import subprocess
+import tempfile
+import time
 import numpy as np
 import cv2
 import torch
@@ -20,6 +23,9 @@ except ImportError:
     VideoFromFile = None
 
 _FACE_APP_CACHE = None
+_NVENC_AVAILABLE_CACHE = None
+
+_MP4_COPY_AUDIO_CODECS = {"aac", "mp3", "alac", "ac3", "eac3"}
 
 
 @PromptServer.instance.routes.post("/fancamcut/select_video")
@@ -50,13 +56,81 @@ async def select_local_video(request):
     return web.json_response({"status": "ok", "path": os.path.normpath(selected) if selected else ""})
 
 
+def resolve_ffmpeg_bin():
+    win_default = r"C:\ffmpeg\bin\ffmpeg.EXE"
+    if os.path.exists(win_default):
+        return win_default
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    raise RuntimeError("未检测到 ffmpeg，请先安装 ffmpeg 并将其加入系统 PATH。")
+
+
+def resolve_ffprobe_bin(ffmpeg_bin):
+    ffmpeg_dir = os.path.dirname(ffmpeg_bin)
+    if ffmpeg_dir:
+        for name in ("ffprobe.EXE", "ffprobe.exe", "ffprobe"):
+            candidate = os.path.join(ffmpeg_dir, name)
+            if os.path.exists(candidate):
+                return candidate
+    return shutil.which("ffprobe")
+
+
+def is_nvenc_available(ffmpeg_bin):
+    global _NVENC_AVAILABLE_CACHE
+    if _NVENC_AVAILABLE_CACHE is not None:
+        return _NVENC_AVAILABLE_CACHE
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        _NVENC_AVAILABLE_CACHE = (res.returncode == 0 and "h264_nvenc" in res.stdout)
+    except Exception:
+        _NVENC_AVAILABLE_CACHE = False
+    return _NVENC_AVAILABLE_CACHE
+
+
+def choose_audio_codec_args(ffprobe_bin, video_path):
+    if not ffprobe_bin:
+        return ["-c:a", "aac", "-b:a", "192k"], "aac (未检测到 ffprobe，自动转码兼容 MP4)"
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        codec = res.stdout.strip().splitlines()[0].strip().lower() if res.stdout.strip() else ""
+        if not codec:
+            return ["-c:a", "copy"], "none (无音轨)"
+        if codec in _MP4_COPY_AUDIO_CODECS:
+            return ["-c:a", "copy"], f"copy ({codec})"
+        return ["-c:a", "aac", "-b:a", "192k"], f"aac ({codec} -> aac 兼容 MP4)"
+    except Exception:
+        return ["-c:a", "aac", "-b:a", "192k"], "aac (探测失败，自动转码兼容 MP4)"
+
+
 def get_face_analyzer():
     global _FACE_APP_CACHE
     if _FACE_APP_CACHE is not None:
         return _FACE_APP_CACHE
     if FaceAnalysis is None:
         raise RuntimeError("未检测到 insightface 库，请先安装 insightface 与 onnxruntime-gpu。")
-    
+
     possible_roots = [
         os.path.join(folder_paths.models_dir, "insightface"),
         os.path.expanduser("~/.insightface")
@@ -158,6 +232,15 @@ def apply_gimbal_stabilization(cx, cy, crop_w, crop_h, fps, mode, smooth_strengt
     return sx, sy
 
 
+def _read_stderr_tail(log_path, max_chars=1200):
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        return content[-max_chars:].strip()
+    except Exception:
+        return ""
+
+
 class FancamAutoCutLargeVideo:
     @classmethod
     def INPUT_TYPES(cls):
@@ -244,6 +327,100 @@ class FancamAutoCutLargeVideo:
         crop_h = crop_h - (crop_h % 2)
         return max(64, crop_w), max(64, crop_h)
 
+    def _encode_cropped_video(
+        self,
+        ffmpeg_bin,
+        video_path,
+        out_path,
+        crop_x1,
+        crop_y1,
+        crop_w,
+        crop_h,
+        fps,
+        actual_frames,
+        v_codec,
+        audio_args,
+        pbar,
+        progress_base,
+    ):
+        ffmpeg_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{crop_w}x{crop_h}",
+            "-pix_fmt", "bgr24",
+            "-r", str(fps),
+            "-i", "-",
+            "-i", video_path,
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+            *v_codec,
+            "-pix_fmt", "yuv420p",
+            *audio_args,
+            "-movflags", "+faststart",
+            "-shortest",
+            out_path
+        ]
+
+        stderr_file = tempfile.NamedTemporaryFile(mode="w+", suffix=".log", delete=False)
+        stderr_path = stderr_file.name
+        proc = None
+        cap = None
+        broken_pipe = False
+        idx = 0
+
+        try:
+            proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                raise RuntimeError(f"无法打开视频文件: {video_path}")
+
+            while idx < actual_frames:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                x1 = int(crop_x1[idx])
+                y1 = int(crop_y1[idx])
+                cropped = np.ascontiguousarray(frame[y1:y1 + crop_h, x1:x1 + crop_w])
+                try:
+                    proc.stdin.write(cropped.tobytes())
+                except BrokenPipeError:
+                    broken_pipe = True
+                    break
+                idx += 1
+                if idx % 10 == 0:
+                    pbar.update_absolute(progress_base + idx)
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            raise
+        finally:
+            if cap is not None:
+                cap.release()
+            if proc is not None:
+                if proc.stdin and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                proc.wait()
+            stderr_file.close()
+
+        stderr_tail = _read_stderr_tail(stderr_path)
+        try:
+            os.remove(stderr_path)
+        except OSError:
+            pass
+
+        returncode = proc.returncode if proc is not None else -1
+        return returncode, broken_pipe, stderr_tail
+
     def process_video(
         self,
         目标人脸图像,
@@ -259,6 +436,8 @@ class FancamAutoCutLargeVideo:
         视频=None
     ):
         video_path = extract_video_filepath(视频, 本地视频路径_直读)
+        ffmpeg_bin = resolve_ffmpeg_bin()
+        ffprobe_bin = resolve_ffprobe_bin(ffmpeg_bin)
         app = get_face_analyzer()
 
         ref_img_np = (目标人脸图像[0].cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
@@ -266,7 +445,7 @@ class FancamAutoCutLargeVideo:
         ref_faces = app.get(ref_img_bgr)
         if not ref_faces:
             raise ValueError("在【目标人脸图像】中未检测到清晰人脸，请更换正面清晰照片。")
-        
+
         ref_face = max(ref_faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         target_emb = ref_face.normed_embedding
 
@@ -274,54 +453,59 @@ class FancamAutoCutLargeVideo:
         if not cap.isOpened():
             raise RuntimeError(f"无法打开视频文件: {video_path}")
 
-        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        try:
+            src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
 
-        target_ratio = self.parse_aspect_ratio(裁切纵横比)
-        crop_w, crop_h = self.compute_crop_size(src_w, src_h, target_ratio, 特写放大比例)
+            target_ratio = self.parse_aspect_ratio(裁切纵横比)
+            crop_w, crop_h = self.compute_crop_size(src_w, src_h, target_ratio, 特写放大比例)
 
-        print(f"[FancamCut] 1/2 正在扫描人脸轨迹 | {src_w}x{src_h} -> {crop_w}x{crop_h} | 防抖模式: {防抖稳定模式}")
-        pbar = ProgressBar(total_frames * 2)
+            print(f"[FancamCut] 1/2 正在扫描人脸轨迹 | {src_w}x{src_h} -> {crop_w}x{crop_h} | 防抖模式: {防抖稳定模式}")
+            pbar = ProgressBar(total_frames * 2)
 
-        raw_cx = np.full(total_frames, np.nan, dtype=np.float64)
-        raw_cy = np.full(total_frames, np.nan, dtype=np.float64)
+            raw_cx = np.full(total_frames, np.nan, dtype=np.float64)
+            raw_cy = np.full(total_frames, np.nan, dtype=np.float64)
 
-        frame_idx = 0
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+            frame_idx = 0
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-            if frame_idx < total_frames and frame_idx % 跳帧检测间隔 == 0:
-                det_scale = 1.0
-                if max(src_w, src_h) > 1280:
-                    det_scale = 1280.0 / max(src_w, src_h)
-                    det_frame = cv2.resize(frame, (0, 0), fx=det_scale, fy=det_scale)
-                else:
-                    det_frame = frame
+                if frame_idx < total_frames and frame_idx % 跳帧检测间隔 == 0:
+                    det_scale = 1.0
+                    if max(src_w, src_h) > 1280:
+                        det_scale = 1280.0 / max(src_w, src_h)
+                        det_frame = cv2.resize(frame, (0, 0), fx=det_scale, fy=det_scale)
+                    else:
+                        det_frame = frame
 
-                faces = app.get(det_frame)
-                best_sim = -1.0
-                best_face = None
-                for f in faces:
-                    sim = float(np.dot(target_emb, f.normed_embedding))
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_face = f
+                    faces = app.get(det_frame)
+                    best_sim = -1.0
+                    best_face = None
+                    for f in faces:
+                        sim = float(np.dot(target_emb, f.normed_embedding))
+                        if sim > best_sim:
+                            best_sim = sim
+                            best_face = f
 
-                if best_face is not None and best_sim >= 人脸相似度阈值:
-                    x1, y1, x2, y2 = best_face.bbox / det_scale
-                    raw_cx[frame_idx] = (x1 + x2) * 0.5
-                    raw_cy[frame_idx] = (y1 + y2) * 0.5
+                    if best_face is not None and best_sim >= 人脸相似度阈值:
+                        x1, y1, x2, y2 = best_face.bbox / det_scale
+                        raw_cx[frame_idx] = (x1 + x2) * 0.5
+                        raw_cy[frame_idx] = (y1 + y2) * 0.5
 
-            frame_idx += 1
-            if frame_idx % 10 == 0:
-                pbar.update(10)
+                frame_idx += 1
+                if frame_idx % 10 == 0:
+                    pbar.update_absolute(frame_idx)
+        finally:
+            cap.release()
 
-        cap.release()
         actual_frames = frame_idx
+        if actual_frames == 0:
+            raise RuntimeError(f"未能从视频中读取到任何帧: {video_path}")
+
         raw_cx = raw_cx[:actual_frames]
         raw_cy = raw_cy[:actual_frames]
 
@@ -353,59 +537,69 @@ class FancamAutoCutLargeVideo:
         os.makedirs(temp_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(video_path))[0]
         ratio_tag = 裁切纵横比.split(" ")[0].replace(":", "x")
-        out_path = os.path.join(temp_dir, f"fancam_{base_name}_{ratio_tag}.mp4")
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(temp_dir, f"fancam_{base_name}_{ratio_tag}_{timestamp}.mp4")
 
-        ffmpeg_bin = r"C:\ffmpeg\bin\ffmpeg.EXE" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.EXE") else "ffmpeg"
-        v_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18"] if 开启显卡硬件编码 else ["-c:v", "libx264", "-crf", "18", "-preset", "fast"]
+        nvenc_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18"]
+        cpu_codec = ["-c:v", "libx264", "-crf", "18", "-preset", "fast"]
 
-        ffmpeg_cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-s", f"{crop_w}x{crop_h}",
-            "-pix_fmt", "bgr24",
-            "-r", str(fps),
-            "-i", "-",
-            "-i", video_path,
-            "-map", "0:v:0",
-            "-map", "1:a:0?",
-            *v_codec,
-            "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
-            "-shortest",
-            out_path
-        ]
+        use_nvenc = bool(开启显卡硬件编码) and is_nvenc_available(ffmpeg_bin)
+        if 开启显卡硬件编码 and not use_nvenc:
+            print("[FancamCut] 当前 FFmpeg 环境不支持 h264_nvenc，已自动回退到 libx264 软编码。")
 
-        print(f"[FancamCut] 2/2 正在流式裁切并合成原声视频...")
-        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+        audio_args, audio_desc = choose_audio_codec_args(ffprobe_bin, video_path)
+        print(
+            f"[FancamCut] 2/2 正在流式裁切并合成原声视频 | "
+            f"视频编码: {'h264_nvenc' if use_nvenc else 'libx264'} | 音频: {audio_desc}"
+        )
 
-        cap = cv2.VideoCapture(video_path)
-        idx = 0
-        try:
-            while idx < actual_frames:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                x1 = crop_x1[idx]
-                y1 = crop_y1[idx]
-                cropped = frame[y1:y1 + crop_h, x1:x1 + crop_w]
-                proc.stdin.write(cropped.tobytes())
-                idx += 1
-                if idx % 10 == 0:
-                    pbar.update(10)
-        finally:
-            cap.release()
-            if proc.stdin:
-                proc.stdin.close()
-            proc.wait()
+        returncode, broken_pipe, stderr_tail = self._encode_cropped_video(
+            ffmpeg_bin=ffmpeg_bin,
+            video_path=video_path,
+            out_path=out_path,
+            crop_x1=crop_x1,
+            crop_y1=crop_y1,
+            crop_w=crop_w,
+            crop_h=crop_h,
+            fps=fps,
+            actual_frames=actual_frames,
+            v_codec=nvenc_codec if use_nvenc else cpu_codec,
+            audio_args=audio_args,
+            pbar=pbar,
+            progress_base=total_frames,
+        )
+
+        if returncode != 0 and use_nvenc:
+            print("[FancamCut] 警告：h264_nvenc 编码失败，正在自动回退到 libx264 重试...")
+            returncode, broken_pipe, stderr_tail = self._encode_cropped_video(
+                ffmpeg_bin=ffmpeg_bin,
+                video_path=video_path,
+                out_path=out_path,
+                crop_x1=crop_x1,
+                crop_y1=crop_y1,
+                crop_w=crop_w,
+                crop_h=crop_h,
+                fps=fps,
+                actual_frames=actual_frames,
+                v_codec=cpu_codec,
+                audio_args=audio_args,
+                pbar=pbar,
+                progress_base=total_frames,
+            )
 
         pbar.update_absolute(total_frames * 2)
 
-        if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg 编码失败，返回码: {proc.returncode}")
+        if returncode != 0:
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            pipe_hint = "（写入管道提前断开）" if broken_pipe else ""
+            detail = f"\nFFmpeg 日志:\n{stderr_tail}" if stderr_tail else ""
+            raise RuntimeError(f"FFmpeg 编码失败{pipe_hint}，返回码: {returncode}{detail}")
 
-        print(f"[FancamCut] 裁切与防抖完成！")
+        print(f"[FancamCut] 裁切与防抖完成！输出文件: {out_path}")
 
         if VideoFromFile is not None:
             video_obj = VideoFromFile(out_path)
