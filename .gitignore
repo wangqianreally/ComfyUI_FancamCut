@@ -1,0 +1,10 @@
+﻿__pycache__/
+*.py[cod]
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wav
+*.onnx
+*.safetensors
+.DS_Store
